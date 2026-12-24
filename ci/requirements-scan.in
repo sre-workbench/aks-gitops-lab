@@ -1,0 +1,5 @@
+# After every update of requirements-scan.txt, repeat these changes until Checkov no longer needs them:
+# - asteval is 1.0.10. Checkov asks for 1.0.6, which has two known sandbox flaws.
+# - orjson is left out: 3.13.0 has unpatched flaws. ci/orjson_compat.py takes its place.
+# - ecdsa is left out: CVE-2024-23342 has no fix. ci/ecdsa_compat.py takes its place, for a feature that is not used here.
+checkov==3.4.15

@@ -1,0 +1,138 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      # Only to satisfy the encryption block at init. CI never sees real state.
+      TF_VAR_state_passphrase: ci-only-dummy-passphrase-0000
+      TF_VAR_state_vault_uri: https://example.vault.azure.net
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Format check
+        run: tofu fmt -check -recursive -diff
+
+      - name: Init without backend
+        run: tofu init -backend=false -input=false -lockfile=readonly
+
+      - name: Validate
+        run: tofu validate -no-color
+
+      - name: Validate bootstrap (state storage)
+        run: |
+          tofu -chdir=bootstrap init -backend=false -input=false -lockfile=readonly
+          tofu -chdir=bootstrap validate -no-color
+
+  lint:
+    # TFLint and the azurerm ruleset at pinned versions, both checked against a pinned sha256.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: TFLint (pinned, hash-checked)
+        run: scripts/lint.sh
+
+  security-scan:
+    # Checkov from PyPI, every package pinned by sha256 (ci/requirements-scan.txt).
+    # No third-party scanner action: the Trivy actions were tag-hijacked in March 2026.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Checkov (hash-pinned)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checkov"
+          "$RUNNER_TEMP/checkov/bin/pip" install --quiet --require-hashes --no-deps -r ci/requirements-scan.txt
+          site=$("$RUNNER_TEMP/checkov/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          cp ci/orjson_compat.py "$site/orjson.py"
+          cp ci/ecdsa_compat.py "$site/ecdsa.py"
+          "$RUNNER_TEMP/checkov/bin/checkov" --version
+
+      - name: Scan OpenTofu code, workflows and secrets
+        run: |
+          "$RUNNER_TEMP/checkov/bin/checkov" -d . --framework terraform github_actions secrets \
+            --skip-download --compact
+
+  plan:
+    # Read-only "tofu plan" against the real state, signed in with OIDC: GitHub hands this run a
+    # short-lived token for the CI identity. Only runs of main can get it (federated credential).
+    # The three IDs are stored as repository secrets only so GitHub masks them in the logs;
+    # they grant nothing on their own (the sign-in is the short-lived OIDC token).
+    # Off unless the repository variable AZURE_PLAN is "on". It is off here: this copy has no access to Azure.
+    if: vars.AZURE_PLAN == 'on' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [validate, lint, security-scan]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      # Subscription only for the azurerm provider. ARM_SUBSCRIPTION_ID stays unset on purpose.
+      TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # The Key Vault key provider does not read ARM_* variables, so it gets its OIDC settings as variables.
+      TF_VAR_kv_use_oidc: "true"
+      TF_VAR_state_vault_uri: ${{ secrets.STATE_VAULT_URI }}
+      TF_VAR_kv_use_cli: "false"
+      TF_VAR_kv_tenant_id: ${{ secrets.AZURE_TENANT_ID }}
+      TF_VAR_kv_client_id: ${{ secrets.AZURE_CLIENT_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Init with the remote state
+        env:
+          STATE_ACCOUNT: ${{ secrets.STATE_ACCOUNT }}
+        run: |
+          export TF_VAR_kv_oidc_request_url="$ACTIONS_ID_TOKEN_REQUEST_URL"
+          export TF_VAR_kv_oidc_request_token="$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          tofu init -input=false -lockfile=readonly \
+            -backend-config="storage_account_name=$STATE_ACCOUNT" -backend-config=container_name=tfstate \
+            -backend-config=key=aks-lab.tfstate -backend-config=use_azuread_auth=true -no-color
+
+      - name: Plan (read-only, summary only)
+        run: |
+          export TF_VAR_kv_oidc_request_url="$ACTIONS_ID_TOKEN_REQUEST_URL"
+          export TF_VAR_kv_oidc_request_token="$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          set +e
+          tofu plan -input=false -lock=false -detailed-exitcode -no-color \
+            -var api_allowed_cidr=192.0.2.1/32 > "$RUNNER_TEMP/plan.txt" 2>&1
+          rc=$?
+          set -e
+          mask() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/x.x.x.x/g'; }
+          if [ "$rc" = 1 ]; then mask < "$RUNNER_TEMP/plan.txt" | grep -v '^[[:space:]]*$' | tail -n 25; exit 1; fi
+          grep -E '^(Plan:|No changes)' "$RUNNER_TEMP/plan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/plan.txt"

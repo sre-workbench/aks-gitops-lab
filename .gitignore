@@ -1,0 +1,22 @@
+# OpenTofu working files and state: never commit
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+backend.hcl
+*.tfvars.json
+
+# Credentials
+*.kubeconfig
+kubeconfig*
+.env
+
+# Session helper files
+.session-started

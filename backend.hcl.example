@@ -1,0 +1,5 @@
+# Copy to backend.hcl and fill in the bootstrap outputs. backend.hcl is never committed.
+storage_account_name = "examplestate"
+container_name       = "tfstate"
+key                  = "aks-lab.tfstate"
+use_azuread_auth     = true
